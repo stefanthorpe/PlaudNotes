@@ -101,10 +101,16 @@ class TranscriptSegment:
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> TranscriptSegment:
         return cls(
-            text=data.get("text", ""),
+            text=data.get("text", data.get("content", "")),
             speaker=data.get("speaker", data.get("spk", "")),
-            start_ms=data.get("start_time_ms", data.get("start", data.get("bg", 0))),
-            end_ms=data.get("end_time_ms", data.get("end", data.get("ed", 0))),
+            start_ms=data.get(
+                "start_time_ms",
+                data.get("start_time", data.get("start", data.get("bg", 0))),
+            ),
+            end_ms=data.get(
+                "end_time_ms",
+                data.get("end_time", data.get("end", data.get("ed", 0))),
+            ),
         )
 
 
@@ -381,12 +387,51 @@ class PlaudClient:
 
     # ── Transcripts ─────────────────────────────────────────────
 
+    def _fetch_s3_content(self, url: str) -> str:
+        """Download and decode a Plaud S3 content URL (gzipped JSON or text)."""
+        import gzip, urllib.request
+        raw = urllib.request.urlopen(url, timeout=60).read()
+        try:
+            return gzip.decompress(raw).decode("utf-8")
+        except (OSError, EOFError):
+            return raw.decode("utf-8", errors="replace")
+
+    def _find_content_link(
+        self, detail: dict[str, Any], data_types: tuple[str, ...]
+    ) -> str:
+        """Find the first content_list[].data_link matching one of the given types."""
+        for kind in data_types:
+            for item in detail.get("content_list", []):
+                if item.get("data_type") == kind and item.get("data_link"):
+                    return item["data_link"]
+        return ""
+
     def get_transcript(self, file_id: str) -> Transcript:
         """Get the transcript for a recording."""
+        import json
         file_id = self._validate_file_id(file_id)
         detail = self.get_recording_detail(file_id)
-        trans_result = detail.get("trans_result", {})
 
+        # Modern Plaud API: transcript stored in S3, referenced via
+        # content_list[].data_link. Prefer the polished version.
+        link = self._find_content_link(
+            detail, ("transaction_polish", "transaction")
+        )
+        if link:
+            try:
+                payload = json.loads(self._fetch_s3_content(link))
+                if isinstance(payload, list):
+                    return Transcript(
+                        file_id=file_id,
+                        segments=[TranscriptSegment.from_api(s) for s in payload],
+                    )
+            except Exception as e:
+                logger.warning(
+                    "Failed to fetch S3 transcript for %s: %s", file_id, e
+                )
+
+        # Legacy fallback: trans_result inline on the detail response.
+        trans_result = detail.get("trans_result", {})
         segments = []
         if isinstance(trans_result, dict):
             raw_segments = trans_result.get("segments", trans_result.get("result", []))
@@ -402,6 +447,33 @@ class PlaudClient:
         """Get the AI-generated summary for a recording."""
         file_id = self._validate_file_id(file_id)
         detail = self.get_recording_detail(file_id)
+
+        # Modern Plaud API: summary stored in S3, referenced via
+        # content_list[].data_link with data_type=auto_sum_note.
+        link = self._find_content_link(detail, ("auto_sum_note",))
+        if link:
+            try:
+                import json
+                text = self._fetch_s3_content(link)
+                # Plaud sometimes wraps summary as {"ai_content": "<markdown>"}
+                # and sometimes returns raw markdown directly. Unwrap if JSON.
+                stripped = text.lstrip()
+                if stripped.startswith("{"):
+                    try:
+                        payload = json.loads(text)
+                        if isinstance(payload, dict):
+                            for key in ("ai_content", "content", "summary", "text"):
+                                if isinstance(payload.get(key), str):
+                                    return payload[key]
+                    except json.JSONDecodeError:
+                        pass
+                return text
+            except Exception as e:
+                logger.warning(
+                    "Failed to fetch S3 summary for %s: %s", file_id, e
+                )
+
+        # Legacy fallback: ai_content inline on the detail response.
         ai_content = detail.get("ai_content", "")
         if isinstance(ai_content, dict):
             return ai_content.get("content", ai_content.get("summary", str(ai_content)))
